@@ -349,6 +349,9 @@ export interface DbLoad {
 	rejection_reason: string | null;
 	rejection_notes: string | null;
 	ticket_photo_id: string | null;
+	/** Feet along the job's road line where this load started and ended (0083). */
+	station_start_ft?: number | null;
+	station_end_ft?: number | null;
 }
 
 export class DbJobSitesHelper {
