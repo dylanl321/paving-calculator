@@ -19,7 +19,8 @@ describe('map lenses', () => {
 
 	it('parses only known lenses', () => {
 		expect(parseLens('setup')).toBe('setup');
-		expect(parseLens('quality')).toBeNull();
+		expect(parseLens('quality')).toBe('quality');
+		expect(parseLens('density')).toBeNull();
 		expect(parseLens(null)).toBeNull();
 	});
 
@@ -40,5 +41,15 @@ describe('map lenses', () => {
 		expect(lensColor(sites[2], 'progress', false, new Map())).toBe(LENS_COLORS.done);
 		expect(lensColor(sites[0], 'progress', false, new Map())).toBe(LENS_COLORS.active);
 		expect(lensColor(sites[0], 'progress', true, new Map())).toBe(LENS_COLORS.focus);
+	});
+
+	it('quality shows only jobs with a road line that are active or done', () => {
+		const sites = [
+			{ id: 'a', status: 'active', has_geometry: true, crew_name: null },
+			{ id: 'b', status: 'active', has_geometry: false, crew_name: null },
+			{ id: 'c', status: 'completed', has_geometry: true, crew_name: null },
+			{ id: 'd', status: 'archived', has_geometry: true, crew_name: null }
+		];
+		expect(sitesForLens(sites, 'quality', new Map()).map((s) => s.id)).toEqual(['a', 'c']);
 	});
 });

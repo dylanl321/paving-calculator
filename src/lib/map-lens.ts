@@ -1,14 +1,16 @@
 // Map lenses: one map, a chip row that picks what you are looking at.
 // Today = who is paving now, Progress = how far each job is, Setup = jobs the
-// office still has to draw. Pure so the page and tests share the rules.
+// office still has to draw, Quality = spread rate by station on the paved
+// stretches. Pure so the page and tests share the rules.
 
 import type { UxRole } from '$lib/uxRole';
 
-export type MapLens = 'today' | 'progress' | 'setup';
+export type MapLens = 'today' | 'progress' | 'quality' | 'setup';
 
 export const MAP_LENSES: { id: MapLens; label: string }[] = [
 	{ id: 'today', label: 'Today' },
 	{ id: 'progress', label: 'Progress' },
+	{ id: 'quality', label: 'Quality' },
 	{ id: 'setup', label: 'Setup' }
 ];
 
@@ -38,7 +40,7 @@ export function defaultLensForRole(role: UxRole): MapLens {
 }
 
 export function parseLens(value: string | null | undefined): MapLens | null {
-	return value === 'today' || value === 'progress' || value === 'setup' ? value : null;
+	return value === 'today' || value === 'progress' || value === 'quality' || value === 'setup' ? value : null;
 }
 
 const isActive = (s: LensSite) => s.status === 'active' || s.status === 'logging';
@@ -53,6 +55,9 @@ export function sitesForLens<T extends LensSite>(sites: T[], lens: MapLens, live
 		}
 		case 'progress':
 			return sites.filter((s) => s.status !== 'archived');
+		case 'quality':
+			// Stretches can only be painted on jobs that have a road line.
+			return sites.filter((s) => s.has_geometry && (isActive(s) || s.status === 'completed'));
 		case 'setup':
 			return sites.filter((s) => !s.has_geometry && s.status !== 'archived' && s.status !== 'completed');
 	}
@@ -71,6 +76,7 @@ export const LENS_COLORS = {
 export function lensColor(site: LensSite, lens: MapLens, focused: boolean, live: Map<string, LensLive>): string {
 	if (focused) return LENS_COLORS.focus;
 	if (lens === 'today') return live.get(site.id)?.today_log_open ? LENS_COLORS.logging : LENS_COLORS.idle;
+	if (lens === 'quality') return LENS_COLORS.idle;
 	if (lens === 'setup') return site.has_geometry ? LENS_COLORS.idle : LENS_COLORS.setup;
 	if (site.status === 'completed') return LENS_COLORS.done;
 	if (isActive(site)) return LENS_COLORS.active;
@@ -90,6 +96,11 @@ export function lensSummary<T extends LensSite>(sites: T[], lens: MapLens, live:
 		return shown.length === 0
 			? 'Every open job has a road line'
 			: `${shown.length} job${shown.length === 1 ? ' needs' : 's need'} a road line`;
+	}
+	if (lens === 'quality') {
+		return shown.length === 0
+			? 'No job with a road line to check yet'
+			: 'Pick a job to see its spread rate by station';
 	}
 	const active = sites.filter(isActive).length;
 	const done = sites.filter((s) => s.status === 'completed').length;

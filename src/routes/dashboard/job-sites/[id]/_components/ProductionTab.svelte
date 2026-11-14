@@ -14,10 +14,10 @@
 	import type { Calculation } from '../+page';
 	import SectionHeader from '$lib/components/ui/SectionHeader.svelte';
 	import Button from '$lib/components/ui/Button.svelte';
-	import Card from '$lib/components/ui/Card.svelte';
 	import DailyLogTab from './DailyLogTab.svelte';
 	import CalculationsTab from './CalculationsTab.svelte';
 	import ProjectCalculatorPanel from './ProjectCalculatorPanel.svelte';
+	import QualityPanel from './QualityPanel.svelte';
 
 	let {
 		jobSiteId,
@@ -56,20 +56,10 @@
 	<section class="production-tab__group">
 		<SectionHeader
 			title="Quality"
-			subtitle="Spread-rate compliance and nuclear density are recorded per day."
+			subtitle="Spread rate by station, checked against GDOT Table 12."
 			as="h3"
 		/>
-		<Card padding="md">
-			<div class="qc-pointer">
-				<p>
-					Daily quality control — compliance gauge, nuclear density and spread-rate checks —
-					is captured inside each day's log as work is placed.
-				</p>
-				<Button size="sm" href="/dashboard/job-sites/{jobSiteId}/log">
-					Open Today's Log
-				</Button>
-			</div>
-		</Card>
+		<QualityPanel {jobSiteId} />
 	</section>
 
 {:else}
@@ -127,20 +117,4 @@
 		min-width: 0;
 	}
 
-	.qc-pointer {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--sp-4);
-		flex-wrap: wrap;
-	}
-
-	.qc-pointer p {
-		margin: 0;
-		font-size: var(--fs-sm);
-		color: var(--text-muted);
-		line-height: 1.5;
-		max-width: 60ch;
-		min-width: 0;
-	}
 </style>

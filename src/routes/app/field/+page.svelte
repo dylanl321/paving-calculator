@@ -1,11 +1,20 @@
 <script lang="ts">
+	/**
+	 * Field Today, for the screed operator and the crew. It answers two questions
+	 * before anything else: what am I laying (rate, thickness, width), and how
+	 * much is left today. Add load opens the shared sheet, which also takes the
+	 * station the paver reached so each load gets a real spread rate.
+	 */
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { authStore } from '$lib/stores/auth.svelte';
 	import { toastStore } from '$lib/stores/toast.svelte';
-	import { config } from '$lib/config';
+	import { config, spreadSpecCheck } from '$lib/config';
 	import { localIsoDate } from '$lib/schedule-dates';
 	import ViewSwitcher from '$lib/components/ViewSwitcher.svelte';
+	import AddLoadSheet from '$lib/components/AddLoadSheet.svelte';
+	import { computeTodayAnswer, type TodayLoad } from '$lib/today-answer';
+	import { formatStationFt } from '$lib/load-stations';
 
 	interface JobSite {
 		id: string;
@@ -13,658 +22,384 @@
 		status: string;
 	}
 
-	interface DailyTotals {
-		loads: number;
-		totalTons: number;
-		feetLogged: number;
+	interface LoadRow extends TodayLoad {
+		id: string;
+		ticket_number: string | null;
+		station_start_ft?: number | null;
+		station_end_ft?: number | null;
+	}
+
+	interface JobConfig {
+		lane_width_ft?: number | null;
+		target_spread_rate?: number | null;
+		target_thickness_in?: number | null;
+		mix_type?: string | null;
 	}
 
 	let sites = $state<JobSite[]>([]);
 	let selectedSite = $state<JobSite | null>(null);
 	let loadingData = $state(true);
-	let showLoadForm = $state(false);
-	let showDistanceForm = $state(false);
+	let loads = $state<LoadRow[]>([]);
+	let jobConfig = $state<JobConfig | null>(null);
+	let targetTons = $state<number | null>(null);
+	let endTime = $state<string | null>(null);
+	let loaded = $state(false);
+	let addOpen = $state(false);
+	let now = $state(new Date());
 
-	// Load form state
-	let tons = $state<number | null>(null);
-	let ticketNumber = $state('');
-	let submittingLoad = $state(false);
-
-	// Distance form state
-	let stationFrom = $state('');
-	let stationTo = $state('');
-	let submittingDistance = $state(false);
-
-	// Daily totals
-	let totals = $state<DailyTotals>({ loads: 0, totalTons: 0, feetLogged: 0 });
-
-	onMount(async () => {
-		await authStore.fetch();
-
-		// Redirect non-field roles
-		const fieldRoles = ['laborer', 'operator', 'screed_man', 'foreman'];
-		if (!authStore.loading && authStore.isAuthenticated && !fieldRoles.includes(authStore.org?.role || '')) {
-			goto('/dashboard');
-			return;
-		}
-
-		await fetchSites();
+	onMount(() => {
+		void (async () => {
+			await authStore.fetch();
+			const fieldRoles = ['laborer', 'operator', 'screed_man', 'foreman'];
+			if (!authStore.loading && authStore.isAuthenticated && !fieldRoles.includes(authStore.org?.role || '')) {
+				goto('/dashboard');
+				return;
+			}
+			await fetchSites();
+		})();
+		const timer = setInterval(() => (now = new Date()), 60_000);
+		return () => clearInterval(timer);
 	});
+
+	async function getJson<T>(url: string): Promise<T | null> {
+		try {
+			const res = await fetch(url, { credentials: 'include' });
+			return res.ok ? ((await res.json()) as T) : null;
+		} catch {
+			return null;
+		}
+	}
 
 	async function fetchSites() {
 		try {
 			const res = await fetch('/api/job-sites', { credentials: 'include' });
 			if (!res.ok) throw new Error('Failed to fetch job sites');
-
-			const data = (await res.json()) as { job_sites?: JobSite[] } | JobSite[];
-			sites = Array.isArray(data) ? data : ((data as { job_sites?: JobSite[]; sites?: JobSite[] }).job_sites || (data as { job_sites?: JobSite[]; sites?: JobSite[] }).sites || []);
-
-			// Auto-select if only one site
-			if (sites.length === 1) {
-				selectedSite = sites[0];
-				await fetchTodayTotals();
-			}
+			const data = (await res.json()) as { job_sites?: JobSite[]; sites?: JobSite[] } | JobSite[];
+			const all = Array.isArray(data) ? data : data.job_sites || data.sites || [];
+			sites = all.filter((s) => s.status !== 'archived' && s.status !== 'completed');
+			if (sites.length === 1) await pick(sites[0]);
 		} catch (err) {
 			console.error('Error fetching sites:', err);
-			toastStore.error('Failed to load job sites');
+			toastStore.error('Could not load your jobs');
 		} finally {
 			loadingData = false;
 		}
 	}
 
-	async function fetchTodayTotals() {
+	async function pick(site: JobSite) {
+		selectedSite = site;
+		loaded = false;
+		await refresh();
+	}
+
+	async function refresh() {
 		if (!selectedSite) return;
-
-		try {
-			// Fetch loads for today using date filter
-			const today = localIsoDate();
-			const loadsRes = await fetch(
-				`/api/job-sites/${selectedSite.id}/loads?start_date=${today}&end_date=${today}`,
-				{ credentials: 'include' }
-			);
-			if (loadsRes.ok) {
-				const loadsData = (await loadsRes.json()) as { loads?: { tons?: number }[] } | { tons?: number }[];
-				const loads: { tons?: number }[] = Array.isArray(loadsData) ? loadsData : (loadsData as { loads?: { tons?: number }[] }).loads || [];
-
-				// All loads returned are from today (date filtered by server)
-				totals.loads = loads.length;
-				totals.totalTons = loads.reduce((sum: number, load: { tons?: number }) => sum + (load.tons || 0), 0);
-			}
-
-			// Fetch distance calculations for today
-			const todayStart = new Date();
-			todayStart.setHours(0, 0, 0, 0);
-			const todayStartUnix = Math.floor(todayStart.getTime() / 1000);
-
-			const calcsRes = await fetch(
-				`/api/calculations?job_site_id=${selectedSite.id}`,
-				{ credentials: 'include' }
-			);
-			if (calcsRes.ok) {
-				const calcsData = (await calcsRes.json()) as { calculations?: { created_at?: number; result?: { feet?: number } }[] } | { created_at?: number; result?: { feet?: number } }[];
-				const calculations: { created_at?: number; result?: { feet?: number } }[] = Array.isArray(calcsData) ? calcsData : (calcsData as { calculations?: { created_at?: number; result?: { feet?: number } }[] }).calculations || [];
-
-				// Sum feet from today's calculations
-				totals.feetLogged = calculations
-					.filter(calc => (calc.created_at || 0) >= todayStartUnix)
-					.reduce((sum: number, calc: { result?: { feet?: number } }) => sum + (calc.result?.feet || 0), 0);
-			}
-		} catch (err) {
-			console.error('Error fetching totals:', err);
-		}
+		const id = selectedSite.id;
+		const today = localIsoDate();
+		const [loadsBody, logsBody, configBody] = await Promise.all([
+			getJson<{ loads: LoadRow[] }>(`/api/job-sites/${id}/loads?start_date=${today}&end_date=${today}`),
+			getJson<{ logs: Array<{ log_date: string; target_tons: number | null; end_time: string | null }> }>(
+				`/api/job-sites/${id}/logs?limit=1`
+			),
+			getJson<{ config: JobConfig | null }>(`/api/job-sites/${id}/config`)
+		]);
+		loads = loadsBody?.loads ?? [];
+		const todayLog = logsBody?.logs?.find((l) => l.log_date === today) ?? null;
+		targetTons = todayLog?.target_tons ?? null;
+		endTime = todayLog?.end_time ?? null;
+		jobConfig = configBody?.config ?? null;
+		now = new Date();
+		loaded = true;
 	}
 
-	async function handleAddLoad() {
-		if (!selectedSite) {
-			toastStore.error('No job site selected');
-			return;
-		}
-		if (tons == null || !(tons > 0)) {
-			toastStore.error('Enter the tons on the ticket');
-			return;
-		}
+	const laneWidthFt = $derived(jobConfig?.lane_width_ft ?? null);
+	const targetRate = $derived(jobConfig?.target_spread_rate ?? null);
+	const answer = $derived(
+		computeTodayAnswer({ loads, targetTons, laneWidthFt, targetRateLbsSy: targetRate, endTime, now })
+	);
+	const good = $derived(loads.filter((l) => !l.rejected));
+	const recent = $derived([...good].sort((a, b) => b.timestamp - a.timestamp).slice(0, 4));
+	const nextLoadNumber = $derived(good.length + 1);
 
-		submittingLoad = true;
-		try {
-			const payload: { tons: number; ticket_number?: string; timestamp: number } = {
-				tons,
-				timestamp: Math.floor(Date.now() / 1000)
-			};
-			if (ticketNumber.trim()) {
-				payload.ticket_number = ticketNumber.trim();
-			}
+	const layLine = $derived.by(() => {
+		const parts: string[] = [];
+		if (targetRate) parts.push(`${targetRate} lbs/SY`);
+		if (jobConfig?.target_thickness_in) parts.push(`${jobConfig.target_thickness_in} in`);
+		if (laneWidthFt) parts.push(`${laneWidthFt} ft wide`);
+		return parts.join(' · ');
+	});
 
-			const res = await fetch(`/api/job-sites/${selectedSite.id}/loads`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				credentials: 'include',
-				body: JSON.stringify(payload)
-			});
+	const fmt = (n: number | null, digits = 0) =>
+		n == null ? '—' : n.toLocaleString('en-US', { maximumFractionDigits: digits, minimumFractionDigits: digits });
 
-			if (!res.ok) {
-				const errData = (await res.json()) as { error?: string };
-				throw new Error(errData.error || 'Failed to add load');
-			}
-
-			toastStore.success(`Added ${tons} tons`);
-
-			// Reset form
-			tons = null;
-			ticketNumber = '';
-			showLoadForm = false;
-
-			// Refresh totals
-			await fetchTodayTotals();
-		} catch (err) {
-			console.error('Error adding load:', err);
-			toastStore.error(err instanceof Error ? err.message : 'Failed to add load');
-		} finally {
-			submittingLoad = false;
-		}
-	}
-
-	async function handleLogDistance() {
-		if (!selectedSite) {
-			toastStore.error('No job site selected');
-			return;
-		}
-
-		const from = parseFloat(stationFrom);
-		const to = parseFloat(stationTo);
-
-		if (isNaN(from) || isNaN(to)) {
-			toastStore.error('Enter valid station numbers');
-			return;
-		}
-
-		submittingDistance = true;
-		try {
-			const res = await fetch('/api/calculations', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				credentials: 'include',
-				body: JSON.stringify({
-					calc_type: 'feet_left',
-					job_site_id: selectedSite.id,
-					inputs: { station_start: from, station_end: to },
-					result: { feet: Math.abs(to - from) }
-				})
-			});
-
-			if (!res.ok) {
-				const errData = (await res.json()) as { error?: string };
-				throw new Error(errData.error || 'Failed to log distance');
-			}
-
-			const feet = Math.abs(to - from);
-			toastStore.success(`Logged ${feet.toFixed(0)} feet`);
-
-			// Reset form
-			stationFrom = '';
-			stationTo = '';
-			showDistanceForm = false;
-
-			// Update totals
-			totals.feetLogged += feet;
-		} catch (err) {
-			console.error('Error logging distance:', err);
-			toastStore.error(err instanceof Error ? err.message : 'Failed to log distance');
-		} finally {
-			submittingDistance = false;
-		}
+	function tone(rate: number | null): string {
+		return spreadSpecCheck(rate, targetRate, null)?.status ?? 'none';
 	}
 </script>
 
 <svelte:head>
-	<title>Field View — {config.app.name}</title>
+	<title>Today — {config.app.name}</title>
 </svelte:head>
 
-<div class="field-view">
+<div class="field">
 	{#if loadingData}
-		<div class="loading">Loading...</div>
+		<p class="center muted">Loading…</p>
 	{:else if selectedSite}
-		<div class="site-header">
-			<div class="site-info">
-				<div class="site-name">{selectedSite.name}</div>
-				<div class="site-status">{selectedSite.status}</div>
+		<main class="body">
+			<div class="job-row">
+				<span class="job">{selectedSite.name}</span>
+				{#if sites.length > 1}
+					<button type="button" class="link" onclick={() => (selectedSite = null)}>Switch job</button>
+				{/if}
 			</div>
-		</div>
 
-		<div class="field-content">
-			<!-- Add Load Button -->
-			<button
-				class="action-button green"
-				onclick={() => (showLoadForm = !showLoadForm)}
-				disabled={submittingLoad}
-			>
-				Add Load
-			</button>
+			<section class="card lay" aria-label="What to lay">
+				<span class="label">Lay</span>
+				<span class="lay-value">{layLine || 'No target set yet'}</span>
+				{#if jobConfig?.mix_type}<span class="muted">{jobConfig.mix_type}</span>{/if}
+				{#if !layLine}<span class="muted">The office or foreman sets width and rate on the job's Setup tab.</span>{/if}
+			</section>
 
-			{#if showLoadForm}
-				<div class="inline-form">
-					<div class="form-group">
-						<label for="tons">Tons</label>
-						<input
-							id="tons"
-							type="number"
-							step="0.1"
-							bind:value={tons}
-							disabled={submittingLoad}
-						/>
-					</div>
-					<div class="form-group">
-						<label for="ticket">Ticket Number (optional)</label>
-						<input
-							id="ticket"
-							type="text"
-							bind:value={ticketNumber}
-							disabled={submittingLoad}
-							placeholder="Optional"
-						/>
-					</div>
-					<div class="form-actions">
-						<button
-							class="submit-button"
-							onclick={handleAddLoad}
-							disabled={submittingLoad || !(tons != null && tons > 0)}
-						>
-							{submittingLoad ? 'Submitting...' : 'Submit'}
-						</button>
-						<button
-							class="cancel-button"
-							onclick={() => {
-								showLoadForm = false;
-								tons = null;
-								ticketNumber = '';
-							}}
-							disabled={submittingLoad}
-						>
-							Cancel
-						</button>
-					</div>
+			<h1 class="headline headline--{answer.tone}">{loaded ? answer.headline : 'Loading today…'}</h1>
+
+			<div class="stats">
+				<div class="stat">
+					<span class="label">Feet left</span>
+					<span class="value">{answer.feetLeft != null ? fmt(answer.feetLeft) : '—'}</span>
 				</div>
-			{/if}
-
-			<!-- Log Distance Button -->
-			<button
-				class="action-button blue"
-				onclick={() => (showDistanceForm = !showDistanceForm)}
-				disabled={submittingDistance}
-			>
-				Log Distance
-			</button>
-
-			{#if showDistanceForm}
-				<div class="inline-form">
-					<div class="form-group">
-						<label for="station-from">Station From (feet)</label>
-						<input
-							id="station-from"
-							type="number"
-							step="1"
-							bind:value={stationFrom}
-							disabled={submittingDistance}
-							placeholder="e.g., 1000"
-						/>
-					</div>
-					<div class="form-group">
-						<label for="station-to">Station To (feet)</label>
-						<input
-							id="station-to"
-							type="number"
-							step="1"
-							bind:value={stationTo}
-							disabled={submittingDistance}
-							placeholder="e.g., 1500"
-						/>
-					</div>
-					<div class="form-actions">
-						<button
-							class="submit-button"
-							onclick={handleLogDistance}
-							disabled={submittingDistance}
-						>
-							{submittingDistance ? 'Submitting...' : 'Submit'}
-						</button>
-						<button
-							class="cancel-button"
-							onclick={() => {
-								showDistanceForm = false;
-								stationFrom = '';
-								stationTo = '';
-							}}
-							disabled={submittingDistance}
-						>
-							Cancel
-						</button>
-					</div>
+				<div class="stat">
+					<span class="label">Tons placed</span>
+					<span class="value">{fmt(answer.placedTons, 1)}</span>
 				</div>
-			{/if}
-
-			<!-- Today's Totals -->
-			<div class="totals-section">
-				<h2>Today's Totals</h2>
-				<div class="totals-grid">
-					<div class="total-item">
-						<div class="total-label">Loads</div>
-						<div class="total-value">{totals.loads}</div>
-					</div>
-					<div class="total-item">
-						<div class="total-label">Total Tons</div>
-						<div class="total-value">{totals.totalTons.toFixed(1)}</div>
-					</div>
-					<div class="total-item">
-						<div class="total-label">Feet Logged</div>
-						<div class="total-value">{totals.feetLogged.toFixed(0)}</div>
-					</div>
+				<div class="stat">
+					<span class="label">Loads</span>
+					<span class="value">{answer.loadCount}</span>
 				</div>
 			</div>
-		</div>
 
-		<!-- View switcher -->
+			{#if answer.loadsLeft != null && answer.loadsLeft > 0 && answer.loadsLeft <= 5}
+				<p class="call">About {answer.loadsLeft} load{answer.loadsLeft === 1 ? '' : 's'} left on the order. Tell the foreman.</p>
+			{/if}
+
+			<button type="button" class="add" onclick={() => (addOpen = true)}>Add load</button>
+
+			{#if recent.length}
+				<section class="card loads" aria-label="Last loads">
+					<span class="label">Last loads</span>
+					<ul>
+						{#each recent as l (l.id)}
+							<li>
+								<span class="dot dot--{tone(l.spread_rate)}" aria-hidden="true"></span>
+								<span class="tons">{fmt(l.tons, 1)} t</span>
+								<span class="muted">
+									{#if l.station_start_ft != null && l.station_end_ft != null}
+										{formatStationFt(l.station_start_ft)} to {formatStationFt(l.station_end_ft)}
+									{:else if l.ticket_number}
+										Ticket {l.ticket_number}
+									{/if}
+								</span>
+								<span class="rate">{l.spread_rate ? `${Math.round(l.spread_rate)} lbs/SY` : ''}</span>
+							</li>
+						{/each}
+					</ul>
+				</section>
+			{/if}
+		</main>
+
 		<ViewSwitcher currentView="field" />
+
+		<AddLoadSheet
+			bind:open={addOpen}
+			jobSiteId={selectedSite.id}
+			jobName={selectedSite.name}
+			{nextLoadNumber}
+			{laneWidthFt}
+			targetRateLbsSy={targetRate}
+			onsaved={refresh}
+		/>
 	{:else if sites.length === 0}
-		<div class="empty-state">
-			<p>No projects are assigned to your crew yet.</p>
-			<p>An admin assigns a crew on the project, then it shows up here.</p>
+		<div class="center">
+			<p>No job is assigned to your crew yet.</p>
+			<p class="muted">An admin assigns a crew on the job, then it shows up here.</p>
 		</div>
 	{:else}
-		<div class="site-selector">
-			<h2>Select a Job Site</h2>
-			{#each sites as site}
-				<button
-					class="site-option"
-					onclick={() => {
-						selectedSite = site;
-						fetchTodayTotals();
-					}}
-				>
-					<div class="site-option-name">{site.name}</div>
-					<div class="site-option-status">{site.status}</div>
+		<main class="body">
+			<h1 class="headline">Which job are you on today?</h1>
+			{#each sites as site (site.id)}
+				<button type="button" class="card pick" onclick={() => pick(site)}>
+					<span class="job">{site.name}</span>
+					<span class="muted">{site.status}</span>
 				</button>
 			{/each}
-		</div>
+		</main>
 	{/if}
 </div>
 
 <style>
-	.field-view {
-		min-height: 100vh;
+	.field {
 		min-height: 100dvh;
 		background: var(--bg);
 		color: var(--text);
 		display: flex;
 		flex-direction: column;
 	}
-
-	.loading,
-	.empty-state {
+	.body {
+		flex: 1;
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-4, 16px);
+		padding: var(--sp-4, 16px);
+		max-width: 560px;
+		width: 100%;
+		margin: 0 auto;
+		box-sizing: border-box;
+	}
+	.center {
 		flex: 1;
 		display: flex;
 		flex-direction: column;
 		align-items: center;
 		justify-content: center;
-		gap: 16px;
-		padding: 24px;
+		gap: var(--sp-3, 12px);
+		padding: var(--sp-6, 24px);
 		text-align: center;
+	}
+	.muted {
 		color: var(--text-muted);
 	}
-
-	.site-header {
-		padding: 20px;
-		background: var(--surface);
-		border-bottom: 1px solid var(--border);
+	.job-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--sp-3, 12px);
 	}
-
-	.site-info {
+	.job {
+		font-weight: var(--fw-medium, 500);
+		font-size: var(--fs-lg, 1.125rem);
+	}
+	.link {
+		background: none;
+		border: 0;
+		color: var(--text);
+		text-decoration: underline;
+		min-height: 48px;
+		font: inherit;
+		cursor: pointer;
+	}
+	.card {
+		background: var(--surface);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-lg, 14px);
+		padding: var(--sp-4, 16px);
+	}
+	.label {
+		font-size: var(--fs-sm, 0.875rem);
+		color: var(--text-muted);
+		font-weight: var(--fw-medium, 500);
+	}
+	.lay {
 		display: flex;
 		flex-direction: column;
 		gap: 4px;
 	}
-
-	.site-name {
-		font-size: 1.25rem;
-		font-weight: var(--fw-bold);
-		color: var(--text);
+	.lay-value {
+		font-size: 1.75rem;
+		font-weight: var(--fw-semibold, 600);
+		font-variant-numeric: tabular-nums;
+		letter-spacing: -0.01em;
 	}
-
-	.site-status {
-		font-size: 0.9rem;
-		color: var(--text-muted);
-		text-transform: capitalize;
+	.headline {
+		margin: 0;
+		font-size: 1.75rem;
+		line-height: 1.15;
+		font-weight: var(--fw-semibold, 600);
+		letter-spacing: -0.02em;
 	}
-
-	.field-content {
-		flex: 1;
-		padding: 20px;
-		display: flex;
-		flex-direction: column;
-		gap: 16px;
+	.headline--warn {
+		color: var(--warn);
 	}
-
-	.action-button {
-		width: 100%;
-		height: 64px;
-		border: none;
-		border-radius: var(--radius);
-		font-size: 1.125rem;
-		font-weight: 600;
-		color: white;
-		cursor: pointer;
-		transition: transform 0.15s, box-shadow 0.15s;
-		min-height: 48px;
+	.stats {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: var(--sp-2, 8px);
 	}
-
-	.action-button.green {
-		background: #22c55e;
-		box-shadow: 0 2px 8px -2px rgba(34, 197, 94, 0.5);
-	}
-
-	.action-button.green:hover {
-		background: #16a34a;
-		transform: translateY(-1px);
-		box-shadow: 0 4px 12px -2px rgba(34, 197, 94, 0.6);
-	}
-
-	.action-button.blue {
-		background: #3b82f6;
-		box-shadow: 0 2px 8px -2px rgba(59, 130, 246, 0.5);
-	}
-
-	.action-button.blue:hover {
-		background: #2563eb;
-		transform: translateY(-1px);
-		box-shadow: 0 4px 12px -2px rgba(59, 130, 246, 0.6);
-	}
-
-	.action-button:active {
-		transform: translateY(0);
-	}
-
-	.action-button:disabled {
-		opacity: 0.5;
-		cursor: not-allowed;
-	}
-
-	.inline-form {
+	.stat {
 		background: var(--surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius);
-		padding: 16px;
+		border-radius: var(--radius-md, 10px);
+		padding: var(--sp-3, 12px);
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
-		margin-top: -8px;
+		gap: 2px;
 	}
-
-	.form-group {
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
+	.value {
+		font-size: 1.5rem;
+		font-weight: var(--fw-semibold, 600);
+		font-variant-numeric: tabular-nums;
 	}
-
-	.form-group label {
-		font-size: 0.9rem;
-		font-weight: 600;
-		color: var(--text);
+	.call {
+		margin: 0;
+		padding: var(--sp-3, 12px);
+		border: 1px solid var(--warn);
+		border-radius: var(--radius-md, 10px);
+		color: var(--warn);
+		font-weight: var(--fw-medium, 500);
 	}
-
-	.form-group input {
-		width: 100%;
-		padding: 12px;
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
-		background: var(--bg);
-		color: var(--text);
-		font-size: 1rem;
-		min-height: 48px;
-	}
-
-	.form-group input:focus {
-		outline: none;
-		border-color: var(--accent);
-	}
-
-	.form-actions {
-		display: flex;
-		gap: 12px;
-		margin-top: 4px;
-	}
-
-	.submit-button,
-	.cancel-button {
-		flex: 1;
-		height: 48px;
-		border: none;
-		border-radius: var(--radius);
-		font-size: 1rem;
-		font-weight: 600;
-		cursor: pointer;
-		min-height: 48px;
-	}
-
-	.submit-button {
+	.add {
+		min-height: 64px;
+		border-radius: var(--radius-lg, 14px);
+		border: 1px solid var(--accent);
 		background: var(--accent);
 		color: var(--accent-text);
-	}
-
-	.submit-button:hover {
-		opacity: 0.9;
-	}
-
-	.submit-button:disabled {
-		opacity: 0.5;
-		cursor: not-allowed;
-	}
-
-	.cancel-button {
-		background: var(--border);
-		color: var(--text);
-	}
-
-	.cancel-button:hover {
-		background: var(--border-hover, var(--border));
-	}
-
-	.totals-section {
-		margin-top: 24px;
-		padding: 20px;
-		background: var(--surface);
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
-	}
-
-	.totals-section h2 {
-		margin: 0 0 16px;
-		font-size: 1.125rem;
-		font-weight: var(--fw-bold);
-		color: var(--text);
-	}
-
-	.totals-grid {
-		display: grid;
-		grid-template-columns: repeat(3, 1fr);
-		gap: 16px;
-	}
-
-	.total-item {
-		text-align: center;
-	}
-
-	.total-label {
-		font-size: 0.85rem;
-		color: var(--text-muted);
-		margin-bottom: 4px;
-	}
-
-	.total-value {
-		font-size: 1.5rem;
-		font-weight: var(--fw-bold);
-		color: var(--accent);
-	}
-
-	.site-selector {
-		flex: 1;
-		padding: 20px;
-		display: flex;
-		flex-direction: column;
-		gap: 16px;
-	}
-
-	.site-selector h2 {
-		margin: 0;
+		font: inherit;
 		font-size: 1.25rem;
-		font-weight: var(--fw-bold);
-		color: var(--text);
+		font-weight: var(--fw-semibold, 600);
+		cursor: pointer;
 	}
-
-	.site-option {
-		width: 100%;
-		padding: 16px;
-		background: var(--surface);
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
+	.loads ul {
+		list-style: none;
+		margin: var(--sp-2, 8px) 0 0;
+		padding: 0;
+	}
+	.loads li {
+		display: grid;
+		grid-template-columns: auto auto 1fr auto;
+		align-items: center;
+		gap: var(--sp-3, 12px);
+		min-height: 48px;
+		border-top: 1px solid var(--border);
+	}
+	.loads li:first-child {
+		border-top: 0;
+	}
+	.tons,
+	.rate {
+		font-variant-numeric: tabular-nums;
+		font-weight: var(--fw-medium, 500);
+	}
+	.dot {
+		width: 10px;
+		height: 10px;
+		border-radius: 50%;
+		background: var(--border);
+	}
+	.dot--good {
+		background: var(--good);
+	}
+	.dot--warn {
+		background: var(--warn);
+	}
+	.dot--bad {
+		background: var(--bad);
+	}
+	.pick {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		min-height: 64px;
+		color: var(--text);
+		font: inherit;
 		text-align: left;
 		cursor: pointer;
-		min-height: 48px;
-	}
-
-	.site-option:hover {
-		background: var(--border);
-	}
-
-	.site-option-name {
-		font-size: 1.125rem;
-		font-weight: 600;
-		color: var(--text);
-		margin-bottom: 4px;
-	}
-
-	.site-option-status {
-		font-size: 0.9rem;
-		color: var(--text-muted);
-		text-transform: capitalize;
-	}
-
-	@media (max-width: 480px) {
-		.totals-grid {
-			grid-template-columns: 1fr;
-			gap: 12px;
-		}
-
-		.total-item {
-			display: flex;
-			justify-content: space-between;
-			align-items: center;
-		}
-
-		.total-label {
-			text-align: left;
-			margin-bottom: 0;
-		}
-
-		.total-value {
-			text-align: right;
-		}
 	}
 </style>

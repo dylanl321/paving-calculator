@@ -12,6 +12,8 @@ interface LoadRequestBody {
 	spread_rate?: number | null;
 	notes?: string | null;
 	ticket_photo_id?: string | null;
+	station_start_ft?: number | null;
+	station_end_ft?: number | null;
 }
 
 export const GET: RequestHandler = async ({ params, locals, platform, url }) => {
@@ -98,13 +100,25 @@ export const POST: RequestHandler = async ({ params, locals, platform, request }
 		}
 	}
 
+	const isFt = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 10_000_000;
+	const stationStart = body.station_start_ft ?? null;
+	const stationEnd = body.station_end_ft ?? null;
+	if (stationStart !== null || stationEnd !== null) {
+		if (!isFt(stationStart) || !isFt(stationEnd) || stationEnd <= stationStart) {
+			throw error(400, 'Station end must be past station start');
+		}
+	}
+	if (body.spread_rate != null && (typeof body.spread_rate !== 'number' || !(body.spread_rate > 0) || body.spread_rate > 2000)) {
+		throw error(400, 'Spread rate must be a positive number of lbs/SY');
+	}
+
 	const id = crypto.randomUUID();
 	const now = Math.floor(Date.now() / 1000);
 	const timestamp = typeof body.timestamp === 'number' ? body.timestamp : now;
 
 	await platform!.env.DB
 		.prepare(
-			'INSERT INTO loads (id, job_site_id, user_id, ticket_number, tons, timestamp, spread_rate, notes, lane_number, pass_number, created_at, ticket_photo_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+			'INSERT INTO loads (id, job_site_id, user_id, ticket_number, tons, timestamp, spread_rate, notes, lane_number, pass_number, created_at, ticket_photo_id, station_start_ft, station_end_ft) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
 		)
 		.bind(
 			id,
@@ -118,7 +132,9 @@ export const POST: RequestHandler = async ({ params, locals, platform, request }
 			body.lane_number || null,
 			body.pass_number || null,
 			now,
-			body.ticket_photo_id || null
+			body.ticket_photo_id || null,
+			stationStart,
+			stationEnd
 		)
 		.run();
 
@@ -137,7 +153,9 @@ export const POST: RequestHandler = async ({ params, locals, platform, request }
 		rejected: 0,
 		rejection_reason: null,
 		rejection_notes: null,
-		ticket_photo_id: body.ticket_photo_id || null
+		ticket_photo_id: body.ticket_photo_id || null,
+		station_start_ft: stationStart,
+		station_end_ft: stationEnd
 	};
 
 	await recordAudit(platform!.env.DB, {

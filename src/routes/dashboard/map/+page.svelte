@@ -12,6 +12,14 @@
 	import type { RoadwayLogEventMarker } from '$lib/components/map-v2/RoadwayLogLayer.svelte';
 	import JobMapLayer from './JobMapLayer.svelte';
 	import AddLoadSheet from '$lib/components/AddLoadSheet.svelte';
+	import QualityLayer from './QualityLayer.svelte';
+	import {
+		stretchesFrom,
+		qualityHeadline,
+		formatStationFt,
+		type Stretch,
+		type StationedLoad
+	} from '$lib/load-stations';
 	import {
 		MAP_LENSES,
 		defaultLensForRole,
@@ -251,6 +259,58 @@
 	const ACCENT = '#f2c037';
 
 	const focusedSite = $derived(sites.find((s) => s.id === focusedId) ?? null);
+
+	// Quality lens: the focused job's stationed loads, painted by spread-rate tolerance.
+	let quality = $state<{ jobId: string; stretches: Stretch[] } | null>(null);
+	let qualityLoading = $state(false);
+	const qualityStretches = $derived(
+		quality && focusedSite && quality.jobId === focusedSite.id ? quality.stretches : []
+	);
+	const qualityOff = $derived(qualityStretches.filter((x) => x.status !== 'good'));
+
+	/** The job's road line, start first: the saved route, else its first drawn section. */
+	function roadLineOf(site: MapJobSite): { lat: number; lng: number }[] {
+		if (site.waypoints.length >= 2) return site.waypoints;
+		for (const sec of site.sections) {
+			const g = sec.geometry as { type?: string; coordinates?: unknown } | null;
+			if (g?.type === 'LineString' && Array.isArray(g.coordinates)) {
+				const pts = (g.coordinates as unknown[])
+					.filter((c): c is [number, number] => Array.isArray(c) && typeof c[0] === 'number' && typeof c[1] === 'number')
+					.map(([lng, lat]) => ({ lat, lng }));
+				if (pts.length >= 2) return pts;
+			}
+		}
+		return [];
+	}
+
+	async function loadQuality(jobId: string) {
+		qualityLoading = true;
+		try {
+			const [loadsRes, cfgRes] = await Promise.all([
+				fetch(`/api/job-sites/${jobId}/loads?limit=2000`, { credentials: 'include' }),
+				fetch(`/api/job-sites/${jobId}/config`, { credentials: 'include' })
+			]);
+			const loads = loadsRes.ok ? ((await loadsRes.json()) as { loads: StationedLoad[] }).loads ?? [] : [];
+			const cfg = cfgRes.ok
+				? ((await cfgRes.json()) as { config?: { lane_width_ft?: number | null; target_spread_rate?: number | null } }).config
+				: undefined;
+			quality = {
+				jobId,
+				stretches: stretchesFrom(loads, cfg?.target_spread_rate ?? null, null, cfg?.lane_width_ft ?? null)
+			};
+		} catch {
+			quality = { jobId, stretches: [] };
+		} finally {
+			qualityLoading = false;
+		}
+	}
+
+	$effect(() => {
+		const id = focusedSite?.id;
+		if (lens !== 'quality' || !id) return;
+		if (quality?.jobId === id) return;
+		void loadQuality(id);
+	});
 
 	const visibleSites = $derived.by(() => {
 		const out: MapJobSite[] = [];
@@ -671,6 +731,12 @@
 							{:else}
 								No crew assigned
 							{/if}
+						{:else if lens === 'quality'}
+							{#if qualityLoading && !qualityStretches.length}
+								Checking spread rate…
+							{:else}
+								{qualityHeadline(qualityStretches)}{#if !qualityStretches.length}. Log loads with the station the paver reached and they show here.{/if}
+							{/if}
 						{:else if lens === 'setup'}
 							{#if focusedSite.has_geometry}
 								Road line drawn · {focusedSite.sections.length} section{focusedSite.sections.length === 1 ? '' : 's'}
@@ -682,8 +748,17 @@
 							{#if focusedSite.sections.length} · {focusedSite.sections.filter((x) => x.status === 'completed').length} of {focusedSite.sections.length} sections done{/if}
 						{/if}
 					</p>
+					{#if lens === 'quality' && qualityOff.length}
+						<ul class="quality-list">
+							{#each qualityOff.slice(0, 4) as st (st.id)}
+								<li data-status={st.status}>
+									Sta {formatStationFt(st.startFt)} to {formatStationFt(st.endFt)} · {Math.round(st.rateLbsSy)} lbs/SY · {st.label}
+								</li>
+							{/each}
+						</ul>
+					{/if}
 					<div class="answer-actions">
-						{#if lens === 'today' && focusedSite.status === 'active'}
+						{#if (lens === 'today' || lens === 'quality') && focusedSite.status === 'active'}
 							<button type="button" class="answer-btn primary" onclick={() => (addLoadOpen = true)}>Add load</button>
 						{/if}
 						{#if lens === 'setup' && canEditGeometry}
@@ -741,10 +816,13 @@
 							<JobMapLayer
 								{site}
 								focused={site.id === focusedId}
-								color={lensColor(site, lens, site.id === focusedId, live)}
+								color={lens === 'quality' && site.id === focusedId && qualityStretches.length ? '#94a3b8' : lensColor(site, lens, site.id === focusedId, live)}
 								onSelect={(id) => selectJob(id, { fly: false })}
 							/>
 						{/each}
+						{#if lens === 'quality' && focusedSite && qualityStretches.length}
+							<QualityLayer siteId={focusedSite.id} line={roadLineOf(focusedSite)} stretches={qualityStretches} />
+						{/if}
 					{/snippet}
 				</MapView>
 			{/if}
@@ -753,7 +831,16 @@
 </div>
 
 {#if focusedSite}
-	<AddLoadSheet bind:open={addLoadOpen} jobSiteId={focusedSite.id} jobName={focusedSite.name} nextLoadNumber={(focusedLive?.today_loads ?? 0) + 1} onsaved={fetchLive} />
+	<AddLoadSheet
+		bind:open={addLoadOpen}
+		jobSiteId={focusedSite.id}
+		jobName={focusedSite.name}
+		nextLoadNumber={(focusedLive?.today_loads ?? 0) + 1}
+		onsaved={() => {
+			void fetchLive();
+			if (lens === 'quality' && focusedSite) void loadQuality(focusedSite.id);
+		}}
+	/>
 {/if}
 
 <style>
@@ -1129,6 +1216,32 @@
 		color: var(--bg);
 	}
 
+	.quality-list {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		font-size: var(--fs-sm, 0.875rem);
+	}
+	.quality-list li {
+		padding-left: 14px;
+		position: relative;
+	}
+	.quality-list li::before {
+		content: '';
+		position: absolute;
+		left: 0;
+		top: 0.45em;
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		background: var(--warn);
+	}
+	.quality-list li[data-status='bad']::before {
+		background: var(--bad);
+	}
 	.answer-card {
 		position: absolute;
 		left: 50%;
